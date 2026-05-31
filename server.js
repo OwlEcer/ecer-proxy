@@ -1,105 +1,116 @@
 /**
  * ECER - Binance Futures API Proxy
- * Railway.app üzerinde çalışır, sabit IP sağlar.
- * Telefon IP'si değişse bile bu proxy üzerinden Binance'e erişilir.
+ * Railway.app — sabit IP ile Binance erişimi
  */
 
 const http  = require('http');
 const https = require('https');
 const url   = require('url');
 
-const PORT         = process.env.PORT || 3000;
+const PORT         = process.env.PORT || 8080;
 const BINANCE_BASE = 'https://fapi.binance.com';
 
-// Güvenlik: İzin verilen origin'ler (isteğe bağlı, boş bırakırsan herkese açık)
-// Örnek: ['https://senin-netlify-adresin.netlify.app']
-const ALLOWED_ORIGINS = [];
-
-// ── CORS Headers ──
-function setCORS(res, origin) {
-  const allow = ALLOWED_ORIGINS.length === 0 || ALLOWED_ORIGINS.includes(origin)
-    ? (origin || '*')
-    : 'null';
-  res.setHeader('Access-Control-Allow-Origin',  allow);
+function setCORS(res) {
+  res.setHeader('Access-Control-Allow-Origin',  '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-MBX-APIKEY');
-  res.setHeader('Access-Control-Max-Age',       '86400');
 }
 
-// ── Binance'e istek ilet ──
-function forwardRequest(req, res, body) {
-  const parsed  = url.parse(req.url);
-  const target  = `${BINANCE_BASE}${parsed.path}`;
-  const tParsed = url.parse(target);
-
+function forwardToBinance(method, path, headers, body, res) {
+  const target  = url.parse(BINANCE_BASE + path);
   const options = {
-    hostname: tParsed.hostname,
-    path:     tParsed.path,
-    method:   req.method,
-    headers:  {
-      'Content-Type': req.headers['content-type'] || 'application/x-www-form-urlencoded',
-    }
+    hostname: target.hostname,
+    path:     target.path,
+    method:   method,
+    headers:  {}
   };
 
-  // X-MBX-APIKEY header'ını ilet
-  if (req.headers['x-mbx-apikey']) {
-    options.headers['X-MBX-APIKEY'] = req.headers['x-mbx-apikey'];
+  if (headers['x-mbx-apikey']) {
+    options.headers['X-MBX-APIKEY'] = headers['x-mbx-apikey'];
   }
-
-  if (body) {
+  if (method === 'POST' && body) {
+    options.headers['Content-Type']   = 'application/x-www-form-urlencoded';
     options.headers['Content-Length'] = Buffer.byteLength(body);
   }
 
-  const proxyReq = https.request(options, (proxyRes) => {
-    res.writeHead(proxyRes.statusCode, {
-      'Content-Type': 'application/json',
-    });
-    proxyRes.pipe(res);
+  const req = https.request(options, (proxyRes) => {
+    setCORS(res);
+    res.writeHead(proxyRes.statusCode, { 'Content-Type': 'application/json' });
+    proxyRes.pipe(res, { end: true });
   });
 
-  proxyReq.on('error', (e) => {
-    console.error('Proxy hata:', e.message);
-    res.writeHead(502);
-    res.end(JSON.stringify({ code: -1, msg: 'Proxy hatası: ' + e.message }));
+  req.on('error', (e) => {
+    setCORS(res);
+    res.writeHead(502, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ code: -1, msg: 'Proxy hata: ' + e.message }));
   });
 
-  if (body) proxyReq.write(body);
-  proxyReq.end();
+  req.setTimeout(10000, () => {
+    req.destroy();
+    setCORS(res);
+    res.writeHead(504, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ code: -1, msg: 'Proxy timeout' }));
+  });
+
+  if (body) req.write(body);
+  req.end();
 }
 
-// ── Ana Sunucu ──
 const server = http.createServer((req, res) => {
-  const origin = req.headers.origin || '';
-  setCORS(res, origin);
-
   // OPTIONS preflight
   if (req.method === 'OPTIONS') {
+    setCORS(res);
     res.writeHead(204);
     res.end();
     return;
   }
 
-  // Sağlık kontrolü
+  // Health check
   if (req.url === '/' || req.url === '/health') {
+    setCORS(res);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', service: 'Ecer Proxy', time: Date.now() }));
     return;
   }
 
-  // Sadece /fapi/ ile başlayan istekleri ilet
+  // Proxy IP
+  if (req.url === '/myip') {
+    https.get('https://api.ipify.org?format=json', (r) => {
+      let d = '';
+      r.on('data', c => d += c);
+      r.on('end', () => {
+        setCORS(res);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(d);
+      });
+    }).on('error', () => {
+      setCORS(res);
+      res.end(JSON.stringify({ ip: 'unknown' }));
+    });
+    return;
+  }
+
+  // Sadece /fapi/ ile başlayan istekler
   if (!req.url.startsWith('/fapi/')) {
+    setCORS(res);
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ code: -1, msg: 'Geçersiz endpoint' }));
     return;
   }
 
-  // Body topla (POST için)
+  // Body topla
   let body = '';
   req.on('data', chunk => { body += chunk.toString(); });
-  req.on('end',  ()    => { forwardRequest(req, res, body || null); });
+  req.on('end',  ()    => {
+    forwardToBinance(req.method, req.url, req.headers, body || null, res);
+  });
+  req.on('error', (e) => {
+    res.writeHead(400);
+    res.end(JSON.stringify({ code: -1, msg: e.message }));
+  });
 });
 
-server.listen(PORT, () => {
-  console.log(`Ecer Proxy çalışıyor: http://localhost:${PORT}`);
-  console.log(`Binance hedef: ${BINANCE_BASE}`);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log('Ecer Proxy çalışıyor: http://0.0.0.0:' + PORT);
+  console.log('Binance hedef: ' + BINANCE_BASE);
 });
